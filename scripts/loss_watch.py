@@ -73,6 +73,21 @@ SSH_TARGET = "apps"
 # immediately, because retrying a genuine failure only hides it.
 RETRY_ATTEMPTS = 3
 RETRY_BACKOFF_S = (2, 5)
+
+# Wall-clock budget. The cron trigger that runs this script is hard-capped at 30 s
+# by the harness (opencrabs `TriggerRunner::default`, src/cron/trigger.rs:88) and
+# FAILS OPEN on overrun — which relays a prompt that asserts loss. So the envelope
+# must fit INSIDE the cap. The budget is RUN-WIDE, not per call: this script makes
+# up to three remote() calls (loss read, container name, cause count), so a per-call
+# deadline would multiply by three and still overrun. Measured 2026-11-29 06:15:39Z:
+# the unbounded envelope (3 attempts x 90 s + backoff = 277 s PER CALL) overran and
+# produced a false loss wake costing 242,679 tokens for a store holding zero
+# unmoderated rows.
+REMOTE_TIMEOUT_S = 6
+DEADLINE_S = 22.0
+
+# Set once in main(); every remote() call draws from this single budget.
+_RUN_DEADLINE: float | None = None
 PG_CONTAINER = "postgres"
 PG_DB = "ai_spam_bot"
 DEFAULT_STATE = "/root/.cache/ai-antispam/loss_watch.json"
@@ -143,7 +158,7 @@ CAUSE_CMD = (
 )
 
 
-def sh(args: list[str], timeout: int = 90, stdin: str | None = None) -> tuple[int, str, str]:
+def sh(args: list[str], timeout: int = REMOTE_TIMEOUT_S, stdin: str | None = None) -> tuple[int, str, str]:
     try:
         proc = subprocess.run(
             args, capture_output=True, text=True, timeout=timeout, input=stdin
@@ -153,26 +168,36 @@ def sh(args: list[str], timeout: int = 90, stdin: str | None = None) -> tuple[in
     return proc.returncode, proc.stdout, proc.stderr
 
 
-def remote(script: str, timeout: int = 90, stdin: str | None = None) -> tuple[int, str, str]:
+def remote(script: str, timeout: int = REMOTE_TIMEOUT_S, stdin: str | None = None) -> tuple[int, str, str]:
     """Run a snippet on the apps host, retrying TRANSPORT failures only.
 
     A dropped TCP handshake (``kex_exchange_identification: read: Connection
     reset by peer``) is ssh's own rc=255, not a verdict about the store, so it
     is retried. A remote command that ran and failed returns its own exit code
     and is passed straight through on the first attempt.
+
+    The whole retry ladder is bounded by ``DEADLINE_S`` so the script cannot
+    outlive the harness trigger cap (30 s) and be failed OPEN.
     """
     last: tuple[int, str, str] = (255, "", "no attempt made")
+    deadline = _RUN_DEADLINE if _RUN_DEADLINE is not None else time.monotonic() + DEADLINE_S
     for attempt in range(RETRY_ATTEMPTS):
+        budget = min(timeout, deadline - time.monotonic())
+        if budget < 1.0:
+            return 124, "", f"run-wide deadline {DEADLINE_S:.0f}s exhausted"
         rc, out, err = sh(
-            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", SSH_TARGET, script],
-            timeout=timeout,
+            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", SSH_TARGET, script],
+            timeout=int(budget),
             stdin=stdin,
         )
         if rc not in (255, 124):
             return rc, out, err
         last = (rc, out, err)
         if attempt + 1 < RETRY_ATTEMPTS:
-            time.sleep(RETRY_BACKOFF_S[attempt])
+            nap = RETRY_BACKOFF_S[attempt]
+            if time.monotonic() + nap >= deadline:
+                break
+            time.sleep(nap)
     return last
 
 
@@ -181,7 +206,7 @@ def read_losses(window_min: int, lag_min: int) -> tuple[str | None, int | None, 
     sql = LOSS_SQL % {"window": window_min, "lag": lag_min}
     rc, out, err = remote(
         f"docker exec -i {PG_CONTAINER} psql -U postgres -d {PG_DB} -tA -f -",
-        timeout=90,
+        timeout=REMOTE_TIMEOUT_S,
         stdin=sql,
     )
     if rc != 0:
@@ -224,12 +249,12 @@ def read_cause_count(window_min: int) -> int | None:
         "docker ps --filter label=com.docker.compose.project=ai-antispam"
         " --filter label=com.docker.compose.service=ai-antispam"
         " --format '{{.Names}}' | head -1",
-        timeout=45,
+        timeout=REMOTE_TIMEOUT_S,
     )
     container = out.strip().splitlines()[0].strip() if rc == 0 and out.strip() else ""
     if not container:
         return None
-    rc, out, _ = remote(CAUSE_CMD % {"window": window_min, "container": container}, timeout=90)
+    rc, out, _ = remote(CAUSE_CMD % {"window": window_min, "container": container}, timeout=REMOTE_TIMEOUT_S)
     if rc != 0:
         return None
     try:
@@ -320,6 +345,10 @@ def main() -> int:
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--force", action="store_true", help="ignore the wake floor (bite proof)")
     args = ap.parse_args()
+
+    # Anchor the run-wide budget BEFORE the first remote call.
+    global _RUN_DEADLINE
+    _RUN_DEADLINE = time.monotonic() + DEADLINE_S
 
     cap = retry_cap()
 
