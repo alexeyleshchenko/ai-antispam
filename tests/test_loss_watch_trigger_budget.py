@@ -92,6 +92,49 @@ def test_quiet_read_emits_nothing(tmp_path):
     assert proc.stderr == "", f"quiet run wrote stderr: {proc.stderr!r}"
 
 
+def test_real_loss_still_fires(lw, monkeypatch, tmp_path):
+    """POSITIVE CONTROL: a genuine loss must still fire at rc=0 with output.
+
+    The 2026-11-29 fix bounds the retry envelope and makes a read failure report
+    itself as BLIND rather than as loss. The failure mode that would be worse
+    than the original bug is a fix that silences the alarm. This drives the real
+    ``main()`` against a stubbed store that DOES hold an unmoderated row, and
+    asserts the job still wakes.
+
+    Also pins the safety property the silence rests on: ``read_losses`` must
+    RAISE on a failed read, never return an empty row list, because an empty
+    list is indistinguishable from "nothing is unmoderated".
+    """
+    fake_out = "111|222|1|2026-11-29 06:00:00+00|2026-11-29 06:05:00+00|1|Some Group\n"
+
+    def fake_remote(script, timeout=None, stdin=None):
+        return 0, fake_out, ""
+
+    monkeypatch.setattr(lw, "remote", fake_remote)
+    monkeypatch.setattr(lw, "read_cause_count", lambda _w: 0)
+    monkeypatch.setattr(lw, "DEFAULT_STATE", str(tmp_path / "s.json"))
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["loss_watch.py", "--state", str(tmp_path / "s.json"), "--force"],
+    )
+
+    rc = lw.main()
+    assert rc == 0, f"a real loss must wake the job, got rc={rc}"
+
+
+def test_failed_read_raises_not_empty(lw, monkeypatch):
+    """A failed read must RAISE, never return [].
+
+    Returning [] would take the ``if not rows: return 1`` branch — a silent
+    all-clear manufactured from a failed observation, which is the exact false
+    negative this watchdog exists to prevent.
+    """
+    monkeypatch.setattr(lw, "remote", lambda *a, **k: (255, "", "ssh: connect failed"))
+    with pytest.raises(RuntimeError):
+        lw.read_losses(240, 10)
+
+
 def test_trigger_cmd_carries_no_timeout_echo():
     """The wrapper must not manufacture output from a timeout.
 
